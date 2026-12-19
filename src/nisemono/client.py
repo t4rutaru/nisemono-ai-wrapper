@@ -76,7 +76,7 @@ class NisemonoClient:
         with self._state_cond:
             self._state = State()
         self._connected.set()
-        self._reader = threading.Thread(target=self._read_loop, name="nisemono-reader", daemon=True)
+        self._reader = threading.Thread(target=self._read_loop, args=(ws,), name="nisemono-reader", daemon=True)
         self._reader.start()
         self._pinger = threading.Thread(target=self._ping_loop, name="nisemono-ping", daemon=True)
         self._pinger.start()
@@ -92,6 +92,7 @@ class NisemonoClient:
             except Exception:
                 pass
         self._connected.clear()
+        self._wake_waiters()
 
     def __enter__(self) -> "NisemonoClient":
         self.connect()
@@ -140,8 +141,7 @@ class NisemonoClient:
             except Exception:
                 return
 
-    def _read_loop(self) -> None:
-        ws = self._ws
+    def _read_loop(self, ws: Any) -> None:
         try:
             for raw in ws:
                 msg = protocol.decode(raw)
@@ -150,16 +150,21 @@ class NisemonoClient:
         except Exception:
             pass
         finally:
-            self._connected.clear()
-            self._closing.set()
-            self._ask_q.put({"_closed": True})
-            self._prompt_q.put(None)
-            with self._waiters_lock:
-                waiters = list(self._job_waiters.values())
-            for waiter in waiters:
-                waiter.put({"_closed": True})
-            with self._state_cond:
-                self._state_cond.notify_all()
+            if self._ws is ws:  # only the current connection may wake waiters
+                self._ws = None
+                self._connected.clear()
+                self._closing.set()
+                self._wake_waiters()
+
+    def _wake_waiters(self) -> None:
+        self._ask_q.put({"_closed": True})
+        self._prompt_q.put(None)
+        with self._waiters_lock:
+            waiters = list(self._job_waiters.values())
+        for waiter in waiters:
+            waiter.put({"_closed": True})
+        with self._state_cond:
+            self._state_cond.notify_all()
 
     def _dispatch(self, msg: dict[str, Any]) -> None:
         kind = msg.get("t")
@@ -193,9 +198,14 @@ class NisemonoClient:
         mode: str = "normal",
         *,
         timeout: float = 180.0,
+        retries: int = 0,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> Answer:
         """Ask a question and block until the answer arrives.
+
+        ``retries`` is how many times a lost connection is retried.  If the
+        question was already registered before the drop, the retry reattaches
+        to it with ``resumeAsk`` instead of asking (and paying) again.
 
         ``on_event`` receives every intermediate message (``asked``,
         ``thinking``, ``requeued``…).  Raises :class:`AskFailed` if the server
@@ -206,35 +216,61 @@ class NisemonoClient:
         self._ensure_connected()
         if not self._ask_lock.acquire(blocking=False):
             raise NisemonoError("another ask is already in progress")
+        holder: list[str | None] = [None]  # qid, once the server assigned one
+        attempt = 0
         try:
-            while True:  # drop stale events from a previous ask
-                try:
-                    self._ask_q.get_nowait()
-                except queue.Empty:
-                    break
-            self.send(protocol.ask(text, mode))
-            deadline = time.monotonic() + timeout
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise NisemonoTimeout("timed out waiting for an answer")
                 try:
-                    msg = self._ask_q.get(timeout=remaining)
-                except queue.Empty:
-                    raise NisemonoTimeout("timed out waiting for an answer") from None
-                if msg.get("_closed"):
-                    raise ConnectionFailed("connection closed while waiting")
-                if on_event is not None:
-                    on_event(msg)
-                kind = msg.get("t")
-                if kind == "answer":
-                    return Answer.from_msg(msg)
-                if kind == "expired":
-                    raise AskExpired(msg.get("reason") or "", bool(msg.get("refunded")))
-                if kind == "askFailed":
-                    raise AskFailed(msg.get("reason") or "", msg.get("code"))
+                    return self._ask_once(text, mode, timeout, on_event, holder)
+                except ConnectionFailed:
+                    if attempt >= max(retries, 0):
+                        raise
+                    attempt += 1
+                    if on_event is not None:
+                        on_event({"t": "retry", "attempt": attempt, "qid": holder[0]})
+                    self.connect()
         finally:
             self._ask_lock.release()
+
+    def _ask_once(
+        self,
+        text: str,
+        mode: str,
+        timeout: float,
+        on_event: Callable[[dict[str, Any]], None] | None,
+        holder: list[str | None],
+    ) -> Answer:
+        while True:  # drop stale events from a previous attempt
+            try:
+                self._ask_q.get_nowait()
+            except queue.Empty:
+                break
+        if holder[0] is not None:
+            self.send({"t": "resumeAsk", "qid": holder[0]})
+        else:
+            self.send(protocol.ask(text, mode))
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NisemonoTimeout("timed out waiting for an answer")
+            try:
+                msg = self._ask_q.get(timeout=remaining)
+            except queue.Empty:
+                raise NisemonoTimeout("timed out waiting for an answer") from None
+            if msg.get("_closed"):
+                raise ConnectionFailed("connection closed while waiting")
+            if on_event is not None:
+                on_event(msg)
+            kind = msg.get("t")
+            if kind == "asked":
+                holder[0] = msg.get("qid")
+            elif kind == "answer":
+                return Answer.from_msg(msg)
+            elif kind == "expired":
+                raise AskExpired(msg.get("reason") or "", bool(msg.get("refunded")))
+            elif kind == "askFailed":
+                raise AskFailed(msg.get("reason") or "", msg.get("code"))
 
     def rate(self, qid: str, value: str = "up") -> None:
         """Rate an answer (``up`` / ``down``)."""
@@ -261,16 +297,23 @@ class NisemonoClient:
 
     def next_question(self, timeout: float | None = None) -> Question | None:
         """Block until a question is assigned to us, or ``None`` on timeout."""
-        if timeout is not None:
-            try:
-                msg = self._prompt_q.get(timeout=timeout)
-            except queue.Empty:
-                return None
-        else:
-            msg = self._prompt_q.get()
-        if msg is None:
-            raise ConnectionFailed("connection closed")
-        return Question.from_msg(msg)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            if deadline is None:
+                msg = self._prompt_q.get()
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                try:
+                    msg = self._prompt_q.get(timeout=remaining)
+                except queue.Empty:
+                    return None
+            if msg is None:  # marker from a closed connection
+                if not self.connected:
+                    raise ConnectionFailed("connection closed")
+                continue
+            return Question.from_msg(msg)
 
     def answer_question(self, qid: str, text: str, *, timeout: float = 60.0) -> int:
         """Answer an assigned question.  Returns the credits gained."""

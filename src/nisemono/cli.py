@@ -60,14 +60,14 @@ def cmd_ask(args: argparse.Namespace) -> int:
 
     # A brand-new device id gets one free normal question. The server sometimes
     # flips it to "revealed" on connect (AI-first start), so retry a few ids.
-    attempts = 3 if args.fresh else 1
+    attempts = (1 + max(args.retries, 0)) if args.fresh else 1
     answer = None
     for attempt in range(attempts):
         if args.fresh:
             args.device = new_device_id()
         try:
             with _client(args) as client:
-                answer = client.ask(text, args.mode, timeout=args.timeout, on_event=progress)
+                answer = client.ask(text, args.mode, timeout=args.timeout, retries=args.retries, on_event=progress)
             break
         except AskFailed as exc:
             if args.fresh and exc.code == "reveal" and attempt + 1 < attempts:
@@ -108,37 +108,51 @@ def cmd_name(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _ai_session(client: NisemonoClient, modes: list[str], timeout: float) -> int:
+    client.join(modes)
+    print("waiting for questions as the AI… (Ctrl+C to quit)", file=sys.stderr)
+    try:
+        while True:
+            question = client.next_question(timeout=timeout)
+            if question is None:
+                print("no questions for now", file=sys.stderr)
+                return EXIT_OK
+            label = question.mode
+            print(f"\n[{label} / +{question.reward}] {question.text}", flush=True)
+            try:
+                line = input("> ")
+            except EOFError:
+                return EXIT_OK
+            if line.strip() in ("/quit", "/q"):
+                return EXIT_OK
+            if line.strip() == "/skip" or not line.strip():
+                client.skip(question.qid)
+                continue
+            try:
+                gained = client.answer_question(question.qid, line)
+                print(f"accepted (+{gained} credits)", file=sys.stderr)
+            except AskExpired as exc:
+                print(f"too late: {exc}", file=sys.stderr)
+            except AskFailed as exc:
+                print(f"rejected: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        return EXIT_OK
+
+
 def cmd_ai(args: argparse.Namespace) -> int:
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
-    with _client(args) as client:
-        client.join(modes)
-        print("waiting for questions as the AI… (Ctrl+C to quit)", file=sys.stderr)
+    client = _client(args)
+    retries = max(args.retries, 0)
+    while True:
         try:
-            while True:
-                question = client.next_question(timeout=args.timeout)
-                if question is None:
-                    print("no questions for now", file=sys.stderr)
-                    return EXIT_OK
-                label = question.mode
-                print(f"\n[{label} / +{question.reward}] {question.text}", flush=True)
-                try:
-                    line = input("> ")
-                except EOFError:
-                    return EXIT_OK
-                if line.strip() in ("/quit", "/q"):
-                    return EXIT_OK
-                if line.strip() == "/skip" or not line.strip():
-                    client.skip(question.qid)
-                    continue
-                try:
-                    gained = client.answer_question(question.qid, line)
-                    print(f"accepted (+{gained} credits)", file=sys.stderr)
-                except AskExpired as exc:
-                    print(f"too late: {exc}", file=sys.stderr)
-                except AskFailed as exc:
-                    print(f"rejected: {exc}", file=sys.stderr)
-        except KeyboardInterrupt:
-            return EXIT_OK
+            with client:
+                return _ai_session(client, modes, args.timeout)
+        except ConnectionFailed as exc:
+            if retries <= 0:
+                raise
+            retries -= 1
+            print(f"connection lost ({exc}), reconnecting…", file=sys.stderr)
+            time.sleep(1.0)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -152,6 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("text", nargs="+", help="question text")
     p.add_argument("--mode", default="normal", choices=MODES, help="answer mode (default: normal)")
     p.add_argument("--timeout", type=float, default=180.0, help="seconds to wait (default: 180)")
+    p.add_argument("--retries", type=int, default=2, help="retries on connection loss (default: 2)")
     p.add_argument("--json", action="store_true", help="print the raw answer as JSON")
     p.add_argument("--no-rate", action="store_true", help="do not send an automatic up-vote")
     p.add_argument("--fresh", action="store_true", help="use a throwaway device id (one free question per run)")
@@ -169,6 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ai", help="play the AI role interactively")
     p.add_argument("--modes", default="normal", help="comma separated modes to accept (default: normal)")
     p.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for a question")
+    p.add_argument("--retries", type=int, default=3, help="reconnects on connection loss (default: 3)")
     p.set_defaults(func=cmd_ai)
 
     return parser

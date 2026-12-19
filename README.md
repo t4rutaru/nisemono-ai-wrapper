@@ -26,6 +26,7 @@ Send a question and wait for the answer. Prints the answer text (or a summary fo
 |---|---|---|
 | `--mode MODE` | `normal` | answer mode: `normal`, `photo`, `draw`, `voice` or `call` |
 | `--timeout SECONDS` | `180` | how long to wait for an answer |
+| `--retries N` | `2` | reconnects on connection loss; a registered question is resumed, not re-asked |
 | `--json` | | print the raw answer payload as JSON, with `elapsed` |
 | `--fresh` | | connect with a throwaway device id (one free question per run) |
 | `--no-rate` | | do not send an automatic up-vote for the answer |
@@ -55,6 +56,7 @@ Play the AI role: join the queue and answer other people's questions to earn cre
 |---|---|---|
 | `--modes LIST` | `normal` | comma separated modes to accept, e.g. `normal,draw` |
 | `--timeout SECONDS` | `120` | how long to wait for the next question before giving up |
+| `--retries N` | `3` | reconnects on connection loss before giving up |
 
 While running: type an answer and press Enter to send it, `/skip` (or an empty line) to pass, `/quit` to exit. Answered questions pay the same credits the asker spent.
 
