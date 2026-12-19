@@ -1,0 +1,177 @@
+"""Command line interface: ``nise``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+
+from . import __version__
+from .client import NisemonoClient
+from .errors import AskExpired, AskFailed, ConnectionFailed, NisemonoError, NisemonoTimeout
+from .protocol import DEFAULT_URL, MODES
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_EXPIRED = 2
+
+
+def _fix_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _client(args: argparse.Namespace) -> NisemonoClient:
+    return NisemonoClient(url=args.url, device_id=args.device)
+
+
+def _print_state(state, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(state.raw, ensure_ascii=False, indent=2))
+        return
+    print(f"credits: {state.credits}")
+    if state.name:
+        print(f"name:    {state.name}")
+    print(f"mode:    {state.mode}")
+    if state.tickets:
+        modes = ", ".join(sorted({t.get("mode", "?") for t in state.tickets}))
+        print(f"tickets: {modes}")
+    if state.queue:
+        print(f"queue:   {state.queue.get('total', 0)} waiting")
+    if state.online:
+        print(f"online:  {state.online.get('humans', 0)} humans, {state.online.get('aiQueue', 0)} AI")
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    text = " ".join(args.text)
+    started = time.monotonic()
+
+    def progress(msg: dict) -> None:
+        kind = msg.get("t")
+        if kind == "thinking" and not args.quiet:
+            print("… answering", file=sys.stderr, flush=True)
+        elif kind == "requeued" and not args.quiet:
+            print("… back in the queue", file=sys.stderr, flush=True)
+
+    with _client(args) as client:
+        answer = client.ask(text, args.mode, timeout=args.timeout, on_event=progress)
+    elapsed = time.monotonic() - started
+    if args.json:
+        out = dict(answer.raw)
+        out["elapsed"] = round(elapsed, 2)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    elif answer.text:
+        print(answer.text)
+    elif answer.image:
+        print(f"[image answer, {len(answer.image)} chars of data URL]")
+    elif answer.audio:
+        print(f"[audio answer, {len(answer.audio)} chars of data URL]")
+    if not args.no_rate and answer.qid:
+        try:
+            with _client(args) as client:
+                client.rate(answer.qid, "up")
+        except NisemonoError:
+            pass
+    return EXIT_OK
+
+
+def cmd_state(args: argparse.Namespace) -> int:
+    with _client(args) as client:
+        _print_state(client.state, args.json)
+    return EXIT_OK
+
+
+def cmd_name(args: argparse.Namespace) -> int:
+    with _client(args) as client:
+        client.set_name(args.name)
+        time.sleep(1.0)
+        _print_state(client.state, False)
+    return EXIT_OK
+
+
+def cmd_ai(args: argparse.Namespace) -> int:
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    with _client(args) as client:
+        client.join(modes)
+        print("waiting for questions as the AI… (Ctrl+C to quit)", file=sys.stderr)
+        try:
+            while True:
+                question = client.next_question(timeout=args.timeout)
+                if question is None:
+                    print("no questions for now", file=sys.stderr)
+                    return EXIT_OK
+                label = question.mode
+                print(f"\n[{label} / +{question.reward}] {question.text}", flush=True)
+                try:
+                    line = input("> ")
+                except EOFError:
+                    return EXIT_OK
+                if line.strip() in ("/quit", "/q"):
+                    return EXIT_OK
+                if line.strip() == "/skip" or not line.strip():
+                    client.skip(question.qid)
+                    continue
+                try:
+                    gained = client.answer_question(question.qid, line)
+                    print(f"accepted (+{gained} credits)", file=sys.stderr)
+                except AskExpired as exc:
+                    print(f"too late: {exc}", file=sys.stderr)
+                except AskFailed as exc:
+                    print(f"rejected: {exc}", file=sys.stderr)
+        except KeyboardInterrupt:
+            return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="nise", description="Client for ニセモノAI (nisemono-ai.pages.dev)")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--url", default=DEFAULT_URL, help=f"websocket endpoint (default: {DEFAULT_URL})")
+    parser.add_argument("--device", default=None, help="device id (default: saved in ~/.nisemono/device)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("ask", help="ask a question and wait for the answer")
+    p.add_argument("text", nargs="+", help="question text")
+    p.add_argument("--mode", default="normal", choices=MODES, help="answer mode (default: normal)")
+    p.add_argument("--timeout", type=float, default=180.0, help="seconds to wait (default: 180)")
+    p.add_argument("--json", action="store_true", help="print the raw answer as JSON")
+    p.add_argument("--no-rate", action="store_true", help="do not send an automatic up-vote")
+    p.add_argument("--quiet", action="store_true", help="hide progress messages")
+    p.set_defaults(func=cmd_ask)
+
+    p = sub.add_parser("state", help="show credits and connection state")
+    p.add_argument("--json", action="store_true", help="print the raw state as JSON")
+    p.set_defaults(func=cmd_state)
+
+    p = sub.add_parser("name", help="set the display name")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_name)
+
+    p = sub.add_parser("ai", help="play the AI role interactively")
+    p.add_argument("--modes", default="normal", help="comma separated modes to accept (default: normal)")
+    p.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for a question")
+    p.set_defaults(func=cmd_ai)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    _fix_console()
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except AskExpired as exc:
+        print(f"expired: {exc}", file=sys.stderr)
+        return EXIT_EXPIRED
+    except (AskFailed, ConnectionFailed, NisemonoTimeout, NisemonoError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
