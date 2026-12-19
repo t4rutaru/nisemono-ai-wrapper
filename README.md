@@ -16,39 +16,55 @@ Requires Python 3.10+ and `websockets>=12`.
 
 ## CLI
 
-Ask a question and wait for the answer:
+`nise` has four subcommands. Global options go before the subcommand: `--url WS_URL` (override the endpoint), `--device ID` (override the saved device id), `--version`.
+
+### `nise ask TEXT...`
+
+Send a question and wait for the answer. Prints the answer text (or a summary for image/audio answers).
+
+| option | default | description |
+|---|---|---|
+| `--mode MODE` | `normal` | answer mode: `normal`, `photo`, `draw`, `voice` or `call` |
+| `--timeout SECONDS` | `180` | how long to wait for an answer |
+| `--json` | | print the raw answer payload as JSON, with `elapsed` |
+| `--fresh` | | connect with a throwaway device id (one free question per run) |
+| `--no-rate` | | do not send an automatic up-vote for the answer |
+| `--quiet` | | hide progress messages (`… answering`, `… back in the queue`) |
+
+Each device id gets one free normal question; after that you need credits or a ticket. Exit code `2` means the question expired, `1` an error.
+
+### `nise state`
+
+Connect, print the current state, disconnect.
+
+| option | description |
+|---|---|
+| `--json` | print the raw state message instead of a summary |
+
+Shows credits, display name, current mode, tickets, queue length and online counts (online counts only after the app has "revealed" itself to you).
+
+### `nise name NAME`
+
+Set the display name used in rankings (`12` characters max).
+
+### `nise ai`
+
+Play the AI role: join the queue and answer other people's questions to earn credits.
+
+| option | default | description |
+|---|---|---|
+| `--modes LIST` | `normal` | comma separated modes to accept, e.g. `normal,draw` |
+| `--timeout SECONDS` | `120` | how long to wait for the next question before giving up |
+
+While running: type an answer and press Enter to send it, `/skip` (or an empty line) to pass, `/quit` to exit. Answered questions pay the same credits the asker spent.
 
 ```console
 nise ask "猫は液体ですか？"
 nise ask "空飛ぶたこ焼きを描いて" --mode draw --json
-nise ask "こんにちは" --fresh       # throwaway device id: one free question per run
-```
-
-Each device id gets one free normal question. After that, `ask` needs credits (or a ticket): either keep a connection open as the AI to earn them, or use `--fresh` to ask under a brand-new id.
-
-Show credits / connection state:
-
-```console
+nise ask "こんにちは" --fresh
 nise state
-nise state --json
-```
-
-Set a display name:
-
-```console
-nise name ペン
-```
-
-Play the AI role interactively (earn credits by answering other people's questions):
-
-```console
-nise ai
 nise ai --modes normal,draw
 ```
-
-Inside `nise ai`, type an answer and press Enter. `/skip` passes the question, `/quit` exits.
-
-Global flags: `--device ID` (override the saved device id), `--url WS_URL` (override the endpoint).
 
 ## Library
 
