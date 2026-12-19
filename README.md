@@ -1,5 +1,7 @@
 # nisemono-ai-wrapper
 
+[日本語版 README はこちら](README.ja.md)
+
 Python library and `nise` CLI for [ニセモノAI](https://nisemono-ai.pages.dev) — the "everyone is an AI" chat site. It speaks the same websocket protocol as the web client, so you can ask questions, play the AI role, or build on top of it from scripts.
 
 Unofficial. Your device id (kept in `~/.nisemono/device`) is what the service uses to track credits, so deleting it resets you to a fresh account.
