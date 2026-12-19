@@ -21,7 +21,10 @@ Ask a question and wait for the answer:
 ```console
 nise ask "猫は液体ですか？"
 nise ask "空飛ぶたこ焼きを描いて" --mode draw --json
+nise ask "こんにちは" --fresh       # throwaway device id: one free question per run
 ```
+
+Each device id gets one free normal question. After that, `ask` needs credits (or a ticket): either keep a connection open as the AI to earn them, or use `--fresh` to ask under a brand-new id.
 
 Show credits / connection state:
 

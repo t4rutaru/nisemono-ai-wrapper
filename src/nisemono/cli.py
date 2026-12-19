@@ -9,6 +9,7 @@ import time
 
 from . import __version__
 from .client import NisemonoClient
+from .device import new_device_id
 from .errors import AskExpired, AskFailed, ConnectionFailed, NisemonoError, NisemonoTimeout
 from .protocol import DEFAULT_URL, MODES
 
@@ -57,8 +58,22 @@ def cmd_ask(args: argparse.Namespace) -> int:
         elif kind == "requeued" and not args.quiet:
             print("… back in the queue", file=sys.stderr, flush=True)
 
-    with _client(args) as client:
-        answer = client.ask(text, args.mode, timeout=args.timeout, on_event=progress)
+    # A brand-new device id gets one free normal question. The server sometimes
+    # flips it to "revealed" on connect (AI-first start), so retry a few ids.
+    attempts = 3 if args.fresh else 1
+    answer = None
+    for attempt in range(attempts):
+        if args.fresh:
+            args.device = new_device_id()
+        try:
+            with _client(args) as client:
+                answer = client.ask(text, args.mode, timeout=args.timeout, on_event=progress)
+            break
+        except AskFailed as exc:
+            if args.fresh and exc.code == "reveal" and attempt + 1 < attempts:
+                continue
+            raise
+    assert answer is not None
     elapsed = time.monotonic() - started
     if args.json:
         out = dict(answer.raw)
@@ -139,6 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=180.0, help="seconds to wait (default: 180)")
     p.add_argument("--json", action="store_true", help="print the raw answer as JSON")
     p.add_argument("--no-rate", action="store_true", help="do not send an automatic up-vote")
+    p.add_argument("--fresh", action="store_true", help="use a throwaway device id (one free question per run)")
     p.add_argument("--quiet", action="store_true", help="hide progress messages")
     p.set_defaults(func=cmd_ask)
 
@@ -166,7 +182,17 @@ def main(argv: list[str] | None = None) -> int:
     except AskExpired as exc:
         print(f"expired: {exc}", file=sys.stderr)
         return EXIT_EXPIRED
-    except (AskFailed, ConnectionFailed, NisemonoTimeout, NisemonoError) as exc:
+    except AskFailed as exc:
+        hints = {
+            "reveal": "the free first question was already used for this device id. Try `--fresh` or earn credits with `nise ai`",
+            "credit": exc.reason or "not enough credits",
+            "locked": "this mode unlocks after your first answer",
+            "adult": "photos and calls need the 18+ setting (enable it in the web app)",
+            "crisis": "the app answered with support resources for this text",
+        }
+        print(f"error: {hints.get(exc.code or '', exc.reason or exc.code or 'rejected')}", file=sys.stderr)
+        return EXIT_ERROR
+    except (ConnectionFailed, NisemonoTimeout, NisemonoError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     except KeyboardInterrupt:
